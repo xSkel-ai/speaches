@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from speaches.dependencies import ExecutorRegistryDependency
+from speaches.health import ModelHealthCheckResult, check_loaded_models
 from speaches.model_aliases import ModelId
 from speaches.routers.utils import get_model_card_data_or_raise
 
@@ -24,9 +25,26 @@ class RunningModelsResponse(BaseModel):
     models: list[str] = Field(..., description="List of model IDs that are currently loaded in memory.")
 
 
-@public_router.get("/health", tags=["diagnostic"])
-def health() -> JSONResponse:
-    return JSONResponse(status_code=200, content={"message": "OK"})
+class HealthResponse(BaseModel):
+    message: str = Field(
+        ..., description="'OK' when all loaded models passed their health probe, 'UNHEALTHY' otherwise."
+    )
+    models: list[ModelHealthCheckResult] = Field(
+        ..., description="Per-model health probe results. Empty when no models are loaded."
+    )
+
+
+@public_router.get(
+    "/health",
+    tags=["diagnostic"],
+    responses={200: {"model": HealthResponse}, 503: {"model": HealthResponse}},
+    summary="Run an inference health probe against every loaded model.",
+)
+def health(executor_registry: ExecutorRegistryDependency) -> JSONResponse:
+    results = check_loaded_models(executor_registry)
+    all_healthy = all(result.status == "pass" for result in results)
+    response = HealthResponse(message="OK" if all_healthy else "UNHEALTHY", models=results)
+    return JSONResponse(status_code=200 if all_healthy else 503, content=response.model_dump())
 
 
 @router.get("/api/ps", tags=["experimental"], summary="Get a list of loaded models.")
