@@ -1,0 +1,59 @@
+# Fork-adapted variant of docker-build-and-push.yaml for the xSkel-ai fork:
+# - runs on standard hosted runners instead of the upstream org's custom runner label
+# - pushes to ghcr.io/xskel-ai/speaches instead of ghcr.io/speaches-ai/speaches
+# - builds only the cpu variant for linux/amd64 (cuda variants exceed free runner disk, arm64 under qemu is too slow)
+# - uses the GitHub Actions cache instead of the upstream registry build cache
+name: docker-build-fork
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci-fork-docker
+permissions:
+  contents: read
+  packages: write
+env:
+  REGISTRY: ghcr.io
+  FULL_IMAGE_NAME: ghcr.io/xskel-ai/speaches
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        base-image: ['ubuntu:24.04']
+        include:
+          - base-image: ubuntu:24.04
+            tag-suffix: -cpu
+    steps:
+      - uses: actions/checkout@v5
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ env.FULL_IMAGE_NAME }}
+          flavor: |
+            suffix=${{ matrix.tag-suffix }},onlatest=true
+          tags: |
+            type=ref,event=branch
+            type=sha
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          build-args: |
+            BASE_IMAGE=${{ matrix.base-image }}
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
