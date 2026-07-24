@@ -49,4 +49,9 @@ ENV GRADIO_ANALYTICS_ENABLED="False"
 ENV DISABLE_TELEMETRY=1
 ENV HF_HUB_DISABLE_TELEMETRY=1
 EXPOSE 8000
+# https://docs.docker.com/reference/dockerfile/#healthcheck
+# NOTE: the shell form is used so that `UVICORN_PORT` is resolved inside of the container, which keeps the healthcheck working when the port is overridden.
+# NOTE: `/health` runs an inference probe against every loaded model, so the timeout is generous enough for a large model on a cpu-only deployment.
+HEALTHCHECK --interval=30s --timeout=30s --start-period=30s --start-interval=5s --retries=3 \
+    CMD curl --fail --silent --show-error "http://localhost:${UVICORN_PORT}/health" || exit 1
 CMD ["uvicorn", "--factory", "speaches.main:create_app"]

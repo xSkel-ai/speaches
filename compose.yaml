@@ -20,9 +20,12 @@ services:
     env_file:
       - path: .env
         required: false
+    # NOTE: the image defines the same healthcheck via `HEALTHCHECK` in the Dockerfile. It's repeated here so that older published images, which don't have one baked in, are still checked.
     healthcheck:
-      test: ["CMD", "curl", "--fail", "http://0.0.0.0:8000/health"] # TODO: won't work if a user changes the port
+      # NOTE: `$$` escapes the compose interpolation so that `UVICORN_PORT` is resolved inside of the container instead of on the host.
+      test: ["CMD-SHELL", "curl --fail --silent --show-error http://localhost:$${UVICORN_PORT}/health"]
       interval: 30s
-      timeout: 10s
+      timeout: 30s
       retries: 3
-      start_period: 5s
+      start_period: 30s
+      start_interval: 5s
