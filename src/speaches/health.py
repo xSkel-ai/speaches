@@ -1,4 +1,5 @@
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from functools import lru_cache
 import logging
 from pathlib import Path
@@ -153,6 +154,18 @@ _PROBE_HANDLERS: dict[str, str] = {
 }
 
 
+@contextmanager
+def _preserved_offload_deadline(executor: Executor, model_id: str) -> Generator[None]:
+    # NOTE: probing a model acquires it, which cancels its pending offload timer and, on release, schedules a new one for a full ttl. Without putting the original deadline back, a periodic health check (such as the container healthcheck) would keep every model resident forever and silently defeat the configured model ttls.
+    model = executor.model_manager.loaded_models.get(model_id)
+    expire_at = getattr(model, "expire_at", None)
+    try:
+        yield
+    finally:
+        if expire_at is not None:
+            model.restore_expiry(expire_at)
+
+
 def _unprobed_result(executor: Executor, model_id: str, reason: str) -> ModelHealthCheckResult:
     return ModelHealthCheckResult(
         model_id=model_id,
@@ -173,7 +186,8 @@ def _check_model(executor: Executor, model_id: str) -> ModelHealthCheckResult:
         return _unprobed_result(executor, model_id, f"Executor '{executor.name}' doesn't implement '{handler_name}'")
     start = time.perf_counter()
     try:
-        detail = probe(executor, model_id, _health_check_audio())
+        with _preserved_offload_deadline(executor, model_id):
+            detail = probe(executor, model_id, _health_check_audio())
         duration_ms = (time.perf_counter() - start) * 1000
         logger.debug(f"Health probe for model {model_id} passed in {duration_ms:.0f}ms: {detail}")
         return ModelHealthCheckResult(

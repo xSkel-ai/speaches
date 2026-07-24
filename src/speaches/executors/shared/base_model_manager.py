@@ -50,6 +50,8 @@ class SelfDisposingModel[T]:
         self.ref_count: int = 0
         self.rlock = threading.RLock()
         self.expire_timer: threading.Timer | None = None
+        # NOTE: the monotonic deadline the pending offload timer was scheduled for. Kept around so that a caller which only touches the model without using it (see `restore_expiry`) can put the original deadline back.
+        self.expire_at: float | None = None
         self.model: T | None = None
 
     def unload(self) -> None:
@@ -60,6 +62,7 @@ class SelfDisposingModel[T]:
                 raise ValueError(f"Model {self.model_id} is still in use. {self.ref_count=}")
             if self.expire_timer:
                 self.expire_timer.cancel()
+            self.expire_at = None
             self.model = None
             gc.collect()
             logger.info(f"Model {self.model_id} unloaded")
@@ -82,6 +85,26 @@ class SelfDisposingModel[T]:
                 self.expire_timer.cancel()
             logger.debug(f"Incremented ref count for {self.model_id}, {self.ref_count=}")
 
+    def _schedule_expiry(self, delay: float) -> None:
+        with self.rlock:
+            if self.expire_timer:
+                self.expire_timer.cancel()
+            self.expire_timer = threading.Timer(delay, self.unload)
+            self.expire_timer.start()
+            self.expire_at = time.monotonic() + delay
+
+    def restore_expiry(self, expire_at: float) -> None:
+        with self.rlock:
+            if self.model is None or self.ref_count > 0:
+                return
+            remaining = expire_at - time.monotonic()
+            if remaining <= 0:
+                logger.debug(f"Offload deadline for {self.model_id} has already passed, unloading")
+                self.unload()
+            else:
+                logger.debug(f"Restoring the offload deadline for {self.model_id}, {remaining:.0f}s left")
+                self._schedule_expiry(remaining)
+
     def _decrement_ref(self) -> None:
         with self.rlock:
             self.ref_count -= 1
@@ -89,8 +112,7 @@ class SelfDisposingModel[T]:
             if self.ref_count <= 0:
                 if self.ttl > 0:
                     logger.debug(f"Model {self.model_id} is idle, scheduling offload in {self.ttl}s")
-                    self.expire_timer = threading.Timer(self.ttl, self.unload)
-                    self.expire_timer.start()
+                    self._schedule_expiry(self.ttl)
                 elif self.ttl == 0:
                     logger.info(f"Model {self.model_id} is idle, unloading immediately")
                     self.unload()

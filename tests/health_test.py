@@ -1,4 +1,5 @@
 from collections.abc import Generator
+import time
 from typing import TYPE_CHECKING, cast
 
 from fastapi.testclient import TestClient
@@ -8,6 +9,8 @@ import pytest
 from pytest_mock import MockerFixture
 
 from speaches.audio import Audio
+from speaches.executors.shared.base_model_manager import SelfDisposingModel
+from speaches.executors.shared.handler_protocol import TranscriptionRequest
 from speaches.executors.silero_vad_v5 import SpeechTimestamp
 from speaches.health import check_loaded_models
 from speaches.main import create_app
@@ -17,6 +20,7 @@ if TYPE_CHECKING:
     from speaches.executors.shared.registry import ExecutorRegistry
 
 SAMPLE_RATE = 16000
+TTL = 300
 
 
 class FakeModelManager:
@@ -54,6 +58,18 @@ class FakeVadModelManager(FakeModelManager):
 
 class HandlerlessModelManager(FakeModelManager):
     pass
+
+
+class SelfDisposingTranscriptionModelManager:
+    def __init__(self, model: SelfDisposingModel) -> None:
+        self.loaded_models = {model.model_id: model}
+
+    def handle_non_streaming_transcription_request(
+        self, request: TranscriptionRequest, **_kwargs
+    ) -> openai.types.audio.Transcription:
+        # NOTE: real handlers acquire the model for the duration of the request, which is what cancels and reschedules the offload timer.
+        with self.loaded_models[request.model]:
+            return openai.types.audio.Transcription(text="hello world")
 
 
 class RaisingModelManager(FakeModelManager):
@@ -160,6 +176,36 @@ def test_health_check_probe_exception() -> None:
     assert len(results) == 1
     assert results[0].status == "fail"
     assert "model blew up" in (results[0].error or "")
+
+
+def test_health_check_preserves_offload_deadline() -> None:
+    model = SelfDisposingModel[object]("some/stt-model", load_fn=object, ttl=TTL)
+    with model:
+        pass  # acquiring and releasing the model schedules its offload, like a real request would
+    assert model.expire_at is not None
+    expire_at = model.expire_at
+    registry = fake_registry(
+        [FakeExecutor("whisper", "automatic-speech-recognition", SelfDisposingTranscriptionModelManager(model))]
+    )
+    try:
+        results = check_loaded_models(registry)
+        assert len(results) == 1
+        assert results[0].status == "pass"
+        assert model.expire_at == pytest.approx(expire_at, abs=0.1)
+        assert model.expire_timer is not None
+        # NOTE: the offload was rescheduled for the time that was left of the ttl, not restarted from a full ttl
+        assert model.expire_timer.interval < TTL
+    finally:
+        model.unload()
+
+
+def test_health_check_unloads_a_model_whose_deadline_passed_during_the_probe() -> None:
+    model = SelfDisposingModel[object]("some/stt-model", load_fn=object, ttl=TTL)
+    with model:
+        pass
+    model.restore_expiry(time.monotonic() - 1)
+    assert model.model is None
+    assert model.expire_at is None
 
 
 @pytest.mark.parametrize(
