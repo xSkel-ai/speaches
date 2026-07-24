@@ -1,0 +1,70 @@
+# Fork-adapted variant of docker-build-and-push.yaml for the xSkel-ai fork:
+# - runs on standard hosted runners instead of the upstream org's custom runner label
+# - pushes to ghcr.io/xskel-ai/speaches instead of ghcr.io/speaches-ai/speaches
+# - builds the cpu and cuda variants for linux/amd64 only (arm64 under qemu is too slow)
+# - uses the same cuda base image as the upstream `-cuda` tag so the image is a drop-in replacement
+# - frees preinstalled toolchains from the runner disk so the cuda variant fits
+# - uses the GitHub Actions cache instead of the upstream registry build cache
+name: docker-build-fork
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci-fork-docker
+      - v0.9.0-rc.3-health
+permissions:
+  contents: read
+  packages: write
+env:
+  REGISTRY: ghcr.io
+  FULL_IMAGE_NAME: ghcr.io/xskel-ai/speaches
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        base-image: ['ubuntu:24.04', 'nvidia/cuda:12.9.0-cudnn-runtime-ubuntu24.04']
+        include:
+          - base-image: ubuntu:24.04
+            tag-suffix: -cpu
+          - base-image: nvidia/cuda:12.9.0-cudnn-runtime-ubuntu24.04
+            tag-suffix: -cuda
+    steps:
+      - uses: actions/checkout@v5
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup
+          sudo docker image prune --all --force
+          df -h /
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ env.FULL_IMAGE_NAME }}
+          flavor: |
+            suffix=${{ matrix.tag-suffix }},onlatest=true
+          tags: |
+            type=ref,event=branch
+            type=sha
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          build-args: |
+            BASE_IMAGE=${{ matrix.base-image }}
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=build${{ matrix.tag-suffix }}
+          cache-to: type=gha,mode=max,scope=build${{ matrix.tag-suffix }}
